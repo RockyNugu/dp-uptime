@@ -1,0 +1,61 @@
+# Devil's Playground outage check (WOD-851, Daniel 12-11: free stand-in for UptimeRobot's paid Slack alerts).
+# Loads https://devilsplayground.app/api/config on a schedule. Posts to Slack ONCE when the site goes down and
+# ONCE when it is back, so a long outage does not flood the channel. The Slack webhook lives only in the repo
+# secret DP_SLACK_WEBHOOK, never in this file.
+# Severity: down = RED (players are blocked now). The first line of every message says what is wrong.
+name: uptime
+on:
+  schedule:
+    - cron: '*/30 * * * *'   # every 30 min while the repo is private (free minutes); every 5 min if it goes public
+  workflow_dispatch:
+    inputs:
+      test:
+        description: 'Post a test message to Slack'
+        type: boolean
+        default: false
+permissions:
+  actions: read
+concurrency: uptime
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Load the site (3 tries, 20 s apart)
+        id: probe
+        run: |
+          URL=https://devilsplayground.app/api/config
+          for i in 1 2 3; do
+            CODE=$(curl -s -o body.txt -w '%{http_code}' --max-time 15 "$URL" || echo 000)
+            TYPE=$(head -c 1 body.txt 2>/dev/null || true)
+            if [ "$CODE" = "200" ] && [ "$TYPE" = "{" ]; then echo "up=true" >> "$GITHUB_OUTPUT"; echo "code=$CODE" >> "$GITHUB_OUTPUT"; exit 0; fi
+            echo "try $i: HTTP $CODE"; [ $i -lt 3 ] && sleep 20
+          done
+          echo "up=false" >> "$GITHUB_OUTPUT"; echo "code=$CODE" >> "$GITHUB_OUTPUT"
+      - name: Was it down on the last check?
+        id: prev
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          LAST=$(gh run list -R "$GITHUB_REPOSITORY" -w uptime.yml -s completed -L 1 --json conclusion -q '.[0].conclusion' || true)
+          echo "last=${LAST:-none}"; echo "down=$([ "$LAST" = failure ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Post to Slack on a change
+        env:
+          HOOK: ${{ secrets.DP_SLACK_WEBHOOK }}
+          UP: ${{ steps.probe.outputs.up }}
+          CODE: ${{ steps.probe.outputs.code }}
+          WAS_DOWN: ${{ steps.prev.outputs.down }}
+          TEST: ${{ inputs.test }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          MSG=""
+          if [ "$TEST" = "true" ]; then MSG=":large_green_circle: Test: the outage check can reach Slack. The site answered HTTP $CODE."
+          elif [ "$UP" != "true" ] && [ "$WAS_DOWN" != "true" ]; then MSG=":red_circle: Site down: devilsplayground.app is not answering (HTTP $CODE, 3 tries). Players cannot join or play.\nCheck Render: https://dashboard.render.com/web/srv-dc7oe0dg1s2s73fk3rfg\n$RUN"
+          elif [ "$UP" = "true" ] && [ "$WAS_DOWN" = "true" ]; then MSG=":large_green_circle: Site back up: devilsplayground.app answers again."
+          fi
+          if [ -n "$MSG" ]; then
+            if [ -z "$HOOK" ]; then echo "::error::DP_SLACK_WEBHOOK secret is not set"; exit 1; fi
+            curl -s -f -X POST -H 'content-type: application/json' --data "{\"text\":\"$MSG\"}" "$HOOK" > /dev/null && echo "posted"
+          else echo "no change, nothing posted"; fi
+      - name: Mark the run as down
+        if: steps.probe.outputs.up != 'true'
+        run: exit 1
