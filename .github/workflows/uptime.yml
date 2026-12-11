@@ -6,7 +6,7 @@
 name: uptime
 on:
   schedule:
-    - cron: '*/30 * * * *'   # every 30 min while the repo is private (free minutes); every 5 min if it goes public
+    - cron: '*/5 * * * *'   # every 5 min (public repo: no minute limit; Daniel 12-11)
   workflow_dispatch:
     inputs:
       test:
